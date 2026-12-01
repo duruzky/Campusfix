@@ -1,0 +1,11 @@
+Part 1 – Configuration, Constants & Telegram API Client
+Name: Duru Özkaya
+GitHub Username: duruzky
+Student Number: 2409011006
+
+Contributions:
+Defined core system constants including database path (campusfix.db), resolved log export file (resolved_reports.txt), active report statuses, floor lists, and predefined campus issue mappings.
+Implemented environment-based configuration management for Telegram Bot credentials (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID).
+Built a dependency-free HTTP client (telegram_api) using Python's standard urllib library to communicate with the Telegram Bot API.
+Developed helper functions for sending messages (send_telegram_message), updating inline menus (edit_telegram_message), and verifying group admin permissions (is_authorized_admin).
+Main Responsibility: System configuration, predefined issue mappings, and low-level Telegram HTTP API integration.
