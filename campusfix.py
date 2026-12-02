@@ -376,3 +376,358 @@ def register_support_and_alert(conn, report_id, user_id, source_label="CLI"):
 
     return "added", count
 
+# --- TELEGRAM INTERACTIVE BOT FLOW ---
+
+def get_or_create_tg_user(conn, tg_user, role="user"):
+    tg_id = tg_user["id"]
+    student_no = f"TG-{tg_id}"
+    full_name = f"{tg_user.get('first_name', '')} {tg_user.get('last_name', '')}".strip() or "Telegram User"
+    row = conn.execute("SELECT user_id FROM Users WHERE student_number = ?", (student_no,)).fetchone()
+    if row:
+        return row["user_id"]
+    cur = conn.execute("""
+        INSERT INTO Users (student_number, full_name, role, team_id)
+        VALUES (?, ?, ?, NULL)
+    """, (student_no, full_name, role))
+    return cur.lastrowid
+
+
+def build_floor_keyboard():
+    rows = []
+    current_row = []
+    for label, code in FLOORS:
+        current_row.append({"text": label, "callback_data": f"floor:{code}"})
+        if len(current_row) == 3:
+            rows.append(current_row)
+            current_row = []
+    if current_row:
+        rows.append(current_row)
+    return {"inline_keyboard": rows}
+
+
+def build_room_keyboard(floor_code):
+    if floor_code == "Garden":
+        rooms = ["Garden-Main", "Gazebo", "Parking-Lot", "Main-Entrance"]
+    elif floor_code == "-2":
+        rooms = [f"B2-{i:02d}" for i in range(1, 11)]
+    elif floor_code == "-1":
+        rooms = [f"B1-{i:02d}" for i in range(1, 11)]
+    elif floor_code == "Z":
+        rooms = [f"Z-{i:02d}" for i in range(1, 16)]
+    else:
+        rooms = [f"{floor_code}{i:02d}" for i in range(1, 16)]
+
+    rows = []
+    current_row = []
+    for r in rooms:
+        current_row.append({"text": r, "callback_data": f"room:{floor_code}:{r}"})
+        if len(current_row) == 3:
+            rows.append(current_row)
+            current_row = []
+    if current_row:
+        rows.append(current_row)
+    rows.append([{"text": "⬅️ Back to Floors", "callback_data": "back_floor"}])
+    return {"inline_keyboard": rows}
+
+
+def build_issue_keyboard(floor_code, room):
+    buttons = [
+        ("⚡ Power Outage", "elec"),
+        ("🔌 Socket Broken", "socket"),
+        ("❄️ AC / Heating", "ac"),
+        ("📽️ Projector", "proj"),
+        ("💻 Computer", "pc"),
+        ("💡 Lighting / Lamp", "light"),
+        ("🚪 Door Lock / Window", "lock"),
+        ("🧹 Dirty Room / Trash", "clean"),
+        ("🪑 Desk / Chair", "chair"),
+        ("✍️ Other (Type Issue)", "other"),
+    ]
+    rows = []
+    for i in range(0, len(buttons), 2):
+        pair = buttons[i:i+2]
+        rows.append([
+            {"text": lbl, "callback_data": f"issue:{floor_code}:{room}:{code}"}
+            for lbl, code in pair
+        ])
+    rows.append([{"text": "⬅️ Back to Rooms", "callback_data": f"floor:{floor_code}"}])
+    return {"inline_keyboard": rows}
+
+
+def submit_telegram_report(tg_user, floor_code, room, category_name, issue_type, description):
+    with connect_db() as conn:
+        user_id = get_or_create_tg_user(conn, tg_user)
+        building_label = f"Floor {floor_code}" if floor_code != "Garden" else "Garden"
+        location_id = get_or_create_location(conn, building_label, room)
+        category_id = get_category(conn, category_name, issue_type)
+
+        existing = conn.execute("""
+            SELECT report_id, creator_id, description
+            FROM Reports
+            WHERE location_id = ? AND category_id = ?
+              AND status IN ('Open', 'In Progress')
+            ORDER BY report_id LIMIT 1
+        """, (location_id, category_id)).fetchone()
+
+        if existing:
+            report_id = existing["report_id"]
+            status_code, count = register_support_and_alert(conn, report_id, user_id, source_label="Telegram Menu")
+            if status_code == "self":
+                return f"ℹ️ You already have an open report (#{report_id}) for this issue in {room}."
+            if status_code == "duplicate":
+                return f"ℹ️ You have already supported Report #{report_id}."
+            return (
+                f"🤝 This issue was already reported (Report #{report_id}).\n"
+                f"+1 support has been added to the existing report! (Total supporters: {count})"
+            )
+
+        cur = conn.execute("""
+            INSERT INTO Reports (creator_id, location_id, category_id, description)
+            VALUES (?, ?, ?, ?)
+        """, (user_id, location_id, category_id, description))
+        report_id = cur.lastrowid
+
+        group_msg = (
+            f"📢 New Campus Issue Report (Report #{report_id})\n"
+            f"📍 Floor / Area: {building_label}\n"
+            f"🚪 Room: {room}\n"
+            f"🔧 Issue: {description}\n"
+            f"👤 Reported by: {tg_user.get('first_name', 'Student')}\n\n"
+            f"👍 React with 👍 to support this issue!\n"
+            f"🛠️ Admin resolve command: /resolve {report_id} Resolution note"
+        )
+        sent_msg_id = send_telegram_message(group_msg, chat_id=TELEGRAM_CHAT_ID)
+        if sent_msg_id:
+            conn.execute(
+                "UPDATE Reports SET telegram_message_id = ? WHERE report_id = ?",
+                (sent_msg_id, report_id)
+            )
+
+        return (
+            f"✅ Your report has been saved to campusfix.db! (Report #{report_id})\n"
+            f"📍 Location: {building_label} — {room}\n"
+            f"🔧 Issue: {description}\n"
+            f"Status: Open (Forwarded to the admin group)"
+        )
+
+
+def handle_telegram_reaction(reaction_update):
+    chat_id = reaction_update.get("chat", {}).get("id")
+    message_id = reaction_update.get("message_id")
+    tg_user = reaction_update.get("user")
+    new_reactions = reaction_update.get("new_reaction", [])
+
+    if not tg_user or str(chat_id) != str(TELEGRAM_CHAT_ID):
+        return
+
+    has_thumbs_up = any(
+        r.get("type") == "emoji" and r.get("emoji") == "👍"
+        for r in new_reactions
+    )
+    if not has_thumbs_up:
+        return
+
+    with connect_db() as conn:
+        report = conn.execute(
+            "SELECT report_id FROM Reports WHERE telegram_message_id = ?",
+            (message_id,)
+        ).fetchone()
+        if not report:
+            return
+
+        user_id = get_or_create_tg_user(conn, tg_user, role="user")
+        status_code, count = register_support_and_alert(
+            conn, report["report_id"], user_id, source_label="👍 Reaction"
+        )
+        if status_code == "added":
+            user_name = tg_user.get("first_name", "Student")
+            send_telegram_message(
+                f"👍 {user_name} supported Report #{report['report_id']} via reaction! (Total supporters: {count})",
+                chat_id=TELEGRAM_CHAT_ID
+            )
+
+
+def resolve_telegram_report(tg_user, chat_id, raw_text):
+    if not is_authorized_admin(tg_user["id"], chat_id):
+        return "⛔ Only authorized admins in the operations group can run this command."
+
+    parts = raw_text.split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        return (
+            "⚠️ Invalid usage.\n"
+            "Correct format: /resolve <report_id> <resolution_note>\n"
+            "Example: /resolve 1 Replaced projector HDMI cable"
+        )
+
+    report_id = int(parts[1])
+    resolution_text = parts[2].strip()
+
+    with connect_db() as conn:
+        admin_id = get_or_create_tg_user(conn, tg_user, role="admin")
+        report = conn.execute("""
+            SELECT r.report_id, r.status, r.creator_id, r.description, r.created_at, l.building, l.room
+            FROM Reports r
+            JOIN Locations l ON l.location_id = r.location_id
+            WHERE r.report_id = ?
+        """, (report_id,)).fetchone()
+
+        if report is None:
+            return f"❌ Report #{report_id} does not exist."
+        if report["status"] == "Resolved":
+            return f"ℹ️ Report #{report_id} is already resolved."
+
+        resolved_at_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute("""
+            UPDATE Reports
+            SET status = 'Resolved',
+                resolved_at = ?,
+                resolution = ?,
+                resolved_by = ?
+            WHERE report_id = ?
+        """, (resolved_at_str, resolution_text, admin_id, report_id))
+
+        conn.execute("""
+            INSERT INTO ReportHistory (report_id, admin_id, old_status, new_status, note)
+            VALUES (?, ?, ?, 'Resolved', ?)
+        """, (report_id, admin_id, report["status"], resolution_text))
+
+        recipients = {report["creator_id"]}
+        supporters = conn.execute("SELECT user_id FROM ReportSupport WHERE report_id = ?", (report_id,)).fetchall()
+        recipients.update(row["user_id"] for row in supporters)
+
+        notif_msg = f"Report #{report_id} has been resolved. {resolution_text}"
+        for recipient_id in recipients:
+            conn.execute("""
+                INSERT OR IGNORE INTO Notifications (user_id, report_id, notification_type, message)
+                VALUES (?, ?, 'RESOLVED', ?)
+            """, (recipient_id, report_id, notif_msg))
+
+        export_resolved_reports_file(conn)
+        duration_str = format_duration(report["created_at"], resolved_at_str)
+
+    admin_name = tg_user.get("first_name", "Admin")
+    resolved_msg = (
+        f"✅ CampusFix Issue Resolved!\n"
+        f"🆔 Report: #{report_id}\n"
+        f"📍 Location: {report['building']} — {report['room']}\n"
+        f"🔧 Issue: {report['description']}\n"
+        f"🛠️ Resolution: {resolution_text}\n"
+        f"⏱️ Resolution Time: {duration_str}\n"
+        f"👷 Resolved By: {admin_name}\n"
+        f"📄 Logged to: {RESOLVED_LOG_FILE}"
+    )
+    send_telegram_message(resolved_msg, chat_id=TELEGRAM_CHAT_ID)
+
+    if str(chat_id) != str(TELEGRAM_CHAT_ID):
+        return f"✅ Report #{report_id} marked as Resolved ({duration_str}) and saved to {RESOLVED_LOG_FILE}."
+    return None
+
+
+def run_telegram_bot():
+    initialize_database()
+    seed_database()
+    print("🤖 CampusFix Telegram Bot is listening... (Press Ctrl+C to stop)")
+    print("Commands: /report to submit | /resolve <id> <note> to close | 👍 reaction to support")
+
+    offset = 0
+    waiting_custom_text = {}
+    allowed_updates = json.dumps(["message", "callback_query", "message_reaction"])
+
+    while True:
+        res = telegram_api("getUpdates", {
+            "offset": offset,
+            "timeout": 20,
+            "allowed_updates": allowed_updates
+        })
+        if not res.get("ok"):
+            time.sleep(2)
+            continue
+
+        for update in res.get("result", []):
+            offset = update["update_id"] + 1
+
+            if "message_reaction" in update:
+                handle_telegram_reaction(update["message_reaction"])
+
+            elif "callback_query" in update:
+                cq = update["callback_query"]
+                cq_id = cq["id"]
+                data = cq.get("data", "")
+                msg = cq.get("message", {})
+                chat_id = msg.get("chat", {}).get("id")
+                message_id = msg.get("message_id")
+                from_user = cq["from"]
+
+                telegram_api("answerCallbackQuery", {"callback_query_id": cq_id})
+
+                if data == "back_floor":
+                    waiting_custom_text.pop(from_user["id"], None)
+                    edit_telegram_message(
+                        chat_id, message_id,
+                        "🏢 Please select the Floor / Area where the issue is located:",
+                        build_floor_keyboard()
+                    )
+
+                elif data.startswith("floor:"):
+                    floor_code = data.split(":", 1)[1]
+                    waiting_custom_text.pop(from_user["id"], None)
+                    edit_telegram_message(
+                        chat_id, message_id,
+                        f"📍 Selected Floor/Area: {floor_code}\nNow select the Room / Classroom:",
+                        build_room_keyboard(floor_code)
+                    )
+
+                elif data.startswith("room:"):
+                    _, floor_code, room = data.split(":", 2)
+                    waiting_custom_text.pop(from_user["id"], None)
+                    edit_telegram_message(
+                        chat_id, message_id,
+                        f"📍 Location: Floor {floor_code} — {room}\nPlease select the issue type:",
+                        build_issue_keyboard(floor_code, room)
+                    )
+
+                elif data.startswith("issue:"):
+                    _, floor_code, room, issue_code = data.split(":", 3)
+                    if issue_code == "other":
+                        waiting_custom_text[from_user["id"]] = {"floor": floor_code, "room": room}
+                        edit_telegram_message(
+                            chat_id, message_id,
+                            f"📍 Location: Floor {floor_code} — {room}\n"
+                            f"✍️ Please type a short description of the issue and send it:"
+                        )
+                    else:
+                        cat_name, issue_type, desc = COMMON_ISSUES[issue_code]
+                        reply_text = submit_telegram_report(
+                            from_user, floor_code, room, cat_name, issue_type, desc
+                        )
+                        edit_telegram_message(chat_id, message_id, reply_text)
+
+            elif "message" in update and "text" in update["message"]:
+                msg = update["message"]
+                chat_id = msg["chat"]["id"]
+                from_user = msg["from"]
+                text = msg["text"].strip()
+
+                if text.startswith("/start") or text.startswith("/report"):
+                    waiting_custom_text.pop(from_user["id"], None)
+                    send_telegram_message(
+                        "🏢 Welcome to CampusFix Issue Tracker!\n"
+                        "Please select the Floor / Area where the issue occurred:",
+                        chat_id=chat_id,
+                        reply_markup=build_floor_keyboard()
+                    )
+                elif text.startswith("/resolve"):
+                    reply = resolve_telegram_report(from_user, chat_id, text)
+                    if reply:
+                        send_telegram_message(reply, chat_id=chat_id)
+                elif from_user["id"] in waiting_custom_text:
+                    state = waiting_custom_text.pop(from_user["id"])
+                    reply_text = submit_telegram_report(
+                        from_user,
+                        state["floor"],
+                        state["room"],
+                        "Other",
+                        "General",
+                        text
+                    )
+                    send_telegram_message(reply_text, chat_id=chat_id)

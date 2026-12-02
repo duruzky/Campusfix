@@ -1,0 +1,9 @@
+Part 4 – Interactive Telegram Bot Flow & Reaction Handler
+Name: Eliz Atay GitHub Username: elzixq Student Number: 2509011036
+
+Contributions:
+Built automatic Telegram user registration and synchronization (get_or_create_tg_user) mapped to internal database user accounts.
+Designed multi-step inline keyboard builders (build_floor_keyboard, build_room_keyboard, build_issue_keyboard) for guided issue reporting via Telegram.
+Implemented duplicate-aware Telegram report submission (submit_telegram_report) that converts duplicate submissions into support votes on existing open reports.
+Added real-time 👍 emoji reaction tracking (handle_telegram_reaction) and group admin /resolve command processing (resolve_telegram_report) inside a long-polling event loop (run_telegram_bot).
+Main Responsibility: Interactive Telegram bot workflows, inline navigation menus, and reaction-based community voting.
