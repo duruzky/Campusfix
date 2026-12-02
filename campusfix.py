@@ -731,3 +731,340 @@ def run_telegram_bot():
                         text
                     )
                     send_telegram_message(reply_text, chat_id=chat_id)
+# --- EXISTING CLI FUNCTIONS ---
+
+def create_report(args):
+    with connect_db() as conn:
+        user = get_user(conn, args.user_id)
+        if user["role"] != "user":
+            raise ValueError("Only student users can create reports in this demo.")
+
+        location_id = get_or_create_location(conn, args.building, args.room)
+        category_id = get_category(conn, args.category, args.issue_type)
+
+        existing = conn.execute("""
+            SELECT report_id, description
+            FROM Reports
+            WHERE location_id = ? AND category_id = ?
+              AND status IN ('Open', 'In Progress')
+            ORDER BY report_id
+            LIMIT 1
+        """, (location_id, category_id)).fetchone()
+
+        if existing:
+            print(f"Possible duplicate: report #{existing['report_id']} already exists.")
+            print(f"Existing description: {existing['description']}")
+            print(f"Support it with: python3 app.py support --user-id {args.user_id} --report-id {existing['report_id']}")
+            return
+
+        cur = conn.execute("""
+            INSERT INTO Reports
+            (creator_id, location_id, category_id, description)
+            VALUES (?, ?, ?, ?)
+        """, (args.user_id, location_id, category_id, args.description.strip()))
+        report_id = cur.lastrowid
+        print(f"Report #{report_id} created. Status: Open. Support count: 0.")
+
+
+def support_report(args):
+    with connect_db() as conn:
+        get_user(conn, args.user_id)
+        report = conn.execute("""
+            SELECT report_id, creator_id, status
+            FROM Reports WHERE report_id = ?
+        """, (args.report_id,)).fetchone()
+
+        if report is None:
+            raise ValueError("Report does not exist.")
+        if report["status"] == "Resolved":
+            raise ValueError("This report is already resolved.")
+        if report["creator_id"] == args.user_id:
+            raise ValueError("The report creator cannot support their own report.")
+
+        status_code, count = register_support_and_alert(conn, args.report_id, args.user_id, source_label="CLI")
+        if status_code == "duplicate":
+            raise ValueError("You have already supported this report.")
+
+        print(f"Report #{args.report_id} supported. Total supporters: {count}.")
+        if count == 1:
+            print("Telegram notification sent to admin group.")
+
+
+def list_reports(args):
+    with connect_db() as conn:
+        get_user(conn, args.user_id)
+        rows = conn.execute("""
+            SELECT r.report_id, l.building, l.room,
+                   c.category_name, c.issue_type, r.description,
+                   r.status, r.created_at,
+                   u.full_name AS creator,
+                   COUNT(s.support_id) AS supporters
+            FROM Reports r
+            JOIN Locations l ON l.location_id = r.location_id
+            JOIN Categories c ON c.category_id = r.category_id
+            JOIN Users u ON u.user_id = r.creator_id
+            LEFT JOIN ReportSupport s ON s.report_id = r.report_id
+            GROUP BY r.report_id
+            ORDER BY supporters DESC, r.created_at ASC
+        """).fetchall()
+
+        if not rows:
+            print("No reports yet.")
+            return
+        for row in rows:
+            print(
+                f"#{row['report_id']} | {row['building']} {row['room']} | "
+                f"{row['category_name']} / {row['issue_type']} | "
+                f"{row['status']} | supporters: {row['supporters']}\n"
+                f"  {row['description']} | by {row['creator']} | {row['created_at']}"
+            )
+
+
+def list_categories(args):
+    with connect_db() as conn:
+        get_user(conn, args.user_id)
+        rows = conn.execute("""
+            SELECT category_name, issue_type
+            FROM Categories ORDER BY category_name, issue_type
+        """).fetchall()
+        for row in rows:
+            print(f"{row['category_name']} — {row['issue_type']}")
+
+
+def update_status(args):
+    with connect_db() as conn:
+        admin = get_user(conn, args.user_id)
+        require_admin(admin)
+        report = conn.execute("""
+            SELECT report_id, status, creator_id
+            FROM Reports WHERE report_id = ?
+        """, (args.report_id,)).fetchone()
+        if report is None:
+            raise ValueError("Report does not exist.")
+        if report["status"] == "Resolved":
+            raise ValueError("Resolved reports cannot be changed in this demo.")
+
+        conn.execute("UPDATE Reports SET status = ? WHERE report_id = ?", (args.status, args.report_id))
+        conn.execute("""
+            INSERT INTO ReportHistory (report_id, admin_id, old_status, new_status, note)
+            VALUES (?, ?, ?, ?, ?)
+        """, (args.report_id, args.user_id, report["status"], args.status, args.note))
+        print(f"Report #{args.report_id}: {report['status']} -> {args.status}")
+
+
+def resolve_report(args):
+    with connect_db() as conn:
+        admin = get_user(conn, args.user_id)
+        require_admin(admin)
+        report = conn.execute("""
+            SELECT report_id, status, creator_id, created_at
+            FROM Reports WHERE report_id = ?
+        """, (args.report_id,)).fetchone()
+        if report is None:
+            raise ValueError("Report does not exist.")
+        if report["status"] == "Resolved":
+            raise ValueError("This report is already resolved.")
+
+        resolved_at_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute("""
+            UPDATE Reports
+            SET status = 'Resolved',
+                resolved_at = ?,
+                resolution = ?,
+                resolved_by = ?
+            WHERE report_id = ?
+        """, (resolved_at_str, args.resolution, args.user_id, args.report_id))
+
+        conn.execute("""
+            INSERT INTO ReportHistory (report_id, admin_id, old_status, new_status, note)
+            VALUES (?, ?, ?, 'Resolved', ?)
+        """, (args.report_id, args.user_id, report["status"], args.resolution))
+
+        recipients = {report["creator_id"]}
+        supporters = conn.execute("SELECT user_id FROM ReportSupport WHERE report_id = ?", (args.report_id,)).fetchall()
+        recipients.update(row["user_id"] for row in supporters)
+
+        message = f"Report #{args.report_id} has been resolved. {args.resolution}"
+        for recipient_id in recipients:
+            conn.execute("""
+                INSERT OR IGNORE INTO Notifications (user_id, report_id, notification_type, message)
+                VALUES (?, ?, 'RESOLVED', ?)
+            """, (recipient_id, args.report_id, message))
+
+        export_resolved_reports_file(conn)
+        duration_str = format_duration(report["created_at"], resolved_at_str)
+
+        print(f"Report #{args.report_id} marked as Resolved (Duration: {duration_str}).")
+        print(f"Resolved log exported to {RESOLVED_LOG_FILE}.")
+        resolved_msg = (
+            f"✅ CampusFix Resolved\n"
+            f"Report #{args.report_id} has been resolved.\n"
+            f"Resolution: {args.resolution}\n"
+            f"⏱️ Resolution Time: {duration_str}\n"
+            f"📄 Logged to: {RESOLVED_LOG_FILE}"
+        )
+        if send_telegram_message(resolved_msg):
+            print("Telegram resolution update sent to group.")
+
+
+def show_history(args):
+    with connect_db() as conn:
+        get_user(conn, args.user_id)
+        rows = conn.execute("""
+            SELECT r.report_id, l.building, l.room,
+                   c.category_name, c.issue_type, r.description,
+                   r.created_at, r.resolved_at, r.resolution,
+                   resolver.full_name AS resolver,
+                   COUNT(DISTINCT s.user_id) AS supporters
+            FROM Reports r
+            JOIN Locations l ON l.location_id = r.location_id
+            JOIN Categories c ON c.category_id = r.category_id
+            LEFT JOIN Users resolver ON resolver.user_id = r.resolved_by
+            LEFT JOIN ReportSupport s ON s.report_id = r.report_id
+            WHERE r.status = 'Resolved'
+            GROUP BY r.report_id
+            ORDER BY r.resolved_at DESC
+        """).fetchall()
+
+        if not rows:
+            print("No resolved reports in history.")
+            return
+        for row in rows:
+            duration_str = format_duration(row["created_at"], row["resolved_at"])
+            print(
+                f"#{row['report_id']} | {row['building']} {row['room']} | "
+                f"{row['category_name']} / {row['issue_type']}\n"
+                f"  Reported: {row['created_at']} | Resolved: {row['resolved_at']}\n"
+                f"  Resolution time: {duration_str} | Supporters: {row['supporters']}\n"
+                f"  Resolution: {row['resolution']} | Resolved by: {row['resolver'] or 'Admin'}"
+            )
+
+
+def my_notifications(args):
+    with connect_db() as conn:
+        get_user(conn, args.user_id)
+        rows = conn.execute("""
+            SELECT notification_id, report_id, message, created_at, is_read
+            FROM Notifications WHERE user_id = ? ORDER BY created_at DESC
+        """, (args.user_id,)).fetchall()
+        if not rows:
+            print("You have no notifications.")
+            return
+        for row in rows:
+            print(
+                f"Notification #{row['notification_id']} | Report #{row['report_id']} | "
+                f"{row['created_at']} | {'Read' if row['is_read'] else 'Unread'}\n  {row['message']}"
+            )
+
+
+def mark_notification_read(args):
+    with connect_db() as conn:
+        get_user(conn, args.user_id)
+        cur = conn.execute("""
+            UPDATE Notifications SET is_read = 1
+            WHERE notification_id = ? AND user_id = ?
+        """, (args.notification_id, args.user_id))
+        if cur.rowcount == 0:
+            raise ValueError("Notification not found for this user.")
+        print("Notification marked as read.")
+
+
+def delete_report(args):
+    with connect_db() as conn:
+        user = get_user(conn, args.user_id)
+        report = conn.execute("SELECT report_id, creator_id, status FROM Reports WHERE report_id = ?", (args.report_id,)).fetchone()
+        if report is None:
+            raise ValueError("Report does not exist.")
+        if report["creator_id"] != args.user_id and user["role"] != "admin":
+            raise ValueError("You can delete only your own report.")
+        if report["status"] != "Open":
+            raise ValueError("Only an Open report can be deleted.")
+        if support_count(conn, args.report_id) > 0:
+            raise ValueError("A supported report cannot be deleted.")
+        conn.execute("DELETE FROM Reports WHERE report_id = ?", (args.report_id,))
+        print(f"Report #{args.report_id} deleted.")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="CampusFix — community-supported campus issue tracker")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", help="Create the database tables")
+    sub.add_parser("seed", help="Insert demo users (101, 102, 103, 901), teams, categories and locations")
+    sub.add_parser("bot", help="Run interactive Telegram bot for reporting, reaction support, and resolving")
+
+    p = sub.add_parser("categories", help="List available issue categories")
+    p.add_argument("--user-id", type=int, required=True)
+    p.set_defaults(func=list_categories)
+
+    p = sub.add_parser("report", help="Create a campus issue report")
+    p.add_argument("--user-id", type=int, required=True)
+    p.add_argument("--building", required=True)
+    p.add_argument("--room", required=True)
+    p.add_argument("--category", required=True)
+    p.add_argument("--issue-type", required=True)
+    p.add_argument("--description", required=True)
+    p.set_defaults(func=create_report)
+
+    p = sub.add_parser("support", help="Support an existing report")
+    p.add_argument("--user-id", type=int, required=True)
+    p.add_argument("--report-id", type=int, required=True)
+    p.set_defaults(func=support_report)
+
+    p = sub.add_parser("delete-report", help="Delete an unsupported Open report")
+    p.add_argument("--user-id", type=int, required=True)
+    p.add_argument("--report-id", type=int, required=True)
+    p.set_defaults(func=delete_report)
+
+    p = sub.add_parser("reports", help="List reports by support count")
+    p.add_argument("--user-id", type=int, required=True)
+    p.set_defaults(func=list_reports)
+
+    p = sub.add_parser("status", help="Admin: change report status")
+    p.add_argument("--user-id", type=int, required=True)
+    p.add_argument("--report-id", type=int, required=True)
+    p.add_argument("--status", choices=["Open", "In Progress"], required=True)
+    p.add_argument("--note", default="")
+    p.set_defaults(func=update_status)
+
+    p = sub.add_parser("resolve", help="Admin: resolve a report")
+    p.add_argument("--user-id", type=int, required=True)
+    p.add_argument("--report-id", type=int, required=True)
+    p.add_argument("--resolution", required=True)
+    p.set_defaults(func=resolve_report)
+
+    p = sub.add_parser("history", help="Show all resolved reports")
+    p.add_argument("--user-id", type=int, required=True)
+    p.set_defaults(func=show_history)
+
+    p = sub.add_parser("notifications", help="Show the current user's notifications")
+    p.add_argument("--user-id", type=int, required=True)
+    p.set_defaults(func=my_notifications)
+
+    p = sub.add_parser("read-notification", help="Mark a notification as read")
+    p.add_argument("--user-id", type=int, required=True)
+    p.add_argument("--notification-id", type=int, required=True)
+    p.set_defaults(func=mark_notification_read)
+
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        if args.command == "init":
+            initialize_database()
+        elif args.command == "seed":
+            initialize_database()
+            seed_database()
+        elif args.command == "bot":
+            run_telegram_bot()
+        else:
+            args.func(args)
+    except (ValueError, sqlite3.Error) as error:
+        parser.exit(1, f"Error: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

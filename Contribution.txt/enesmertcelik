@@ -1,0 +1,10 @@
+CLI Operations & Command-Line Interface Entrypoint
+Name: Enes Mert Çelik
+GitHub Username: emccelik-hue
+Student Number: 2309111053
+Contributions:
+Implemented student CLI workflows for creating reports with duplicate detection (create_report), upvoting existing issues (support_report), and deleting unsupported open reports (delete_report).
+Built administrative CLI commands for transitioning report statuses (update_status) with audit history tracking and resolving issues (resolve_report) with automated user notifications.
+Developed query commands to view prioritized active reports (list_reports), inspect resolution history (show_history), list categories (list_categories), and manage user notifications (my_notifications, mark_notification_read).
+Configured the argparse command-line router (build_parser) and top-level error handling entrypoint (main).
+Main Responsibility: Report management, status updates, and administrative operations.
