@@ -1,0 +1,11 @@
+Name:Tuna İkis
+GitHub Username:tunaikis
+Student Number:2409011007
+
+Contributions:
+Implemented user validation (get_user) and role-based access control (require_admin) to protect administrative operations.
+Developed normalized lookup-or-create helpers (get_or_create_location, get_category) to prevent duplicate location and category entries.
+Engineered the unified community support logic (register_support_and_alert) shared between the CLI and Telegram interfaces, enforcing rules against self-support, duplicate votes, and voting on resolved tickets.
+Integrated automatic Telegram admin alerts triggered when an open report receives its first community support vote.
+
+Main Responsibility: Access control, data normalization, and community support/alert business logic.

@@ -291,3 +291,88 @@ def export_resolved_reports_file(conn):
 
     with open(RESOLVED_LOG_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def get_user(conn, user_id):
+    user = conn.execute("""
+        SELECT user_id, student_number, full_name, role, team_id, active
+        FROM Users WHERE user_id = ?
+    """, (user_id,)).fetchone()
+    if user is None or user["active"] != 1:
+        raise ValueError("User not found or inactive. Run 'seed' and check the user ID.")
+    return user
+
+
+def require_admin(user):
+    if user["role"] != "admin":
+        raise ValueError("Permission denied: this command requires an admin account.")
+
+
+def get_or_create_location(conn, building, room):
+    conn.execute("""
+        INSERT OR IGNORE INTO Locations(building, room) VALUES (?, ?)
+    """, (building.strip().upper(), room.strip().upper()))
+    return conn.execute("""
+        SELECT location_id FROM Locations
+        WHERE building = ? AND room = ?
+    """, (building.strip().upper(), room.strip().upper())).fetchone()["location_id"]
+
+
+def get_category(conn, category_name, issue_type):
+    conn.execute("""
+        INSERT OR IGNORE INTO Categories(category_name, issue_type) VALUES (?, ?)
+    """, (category_name, issue_type))
+    row = conn.execute("""
+        SELECT category_id FROM Categories
+        WHERE category_name = ? AND issue_type = ?
+    """, (category_name, issue_type)).fetchone()
+    return row["category_id"]
+
+
+def support_count(conn, report_id):
+    return conn.execute("""
+        SELECT COUNT(*) FROM ReportSupport WHERE report_id = ?
+    """, (report_id,)).fetchone()[0]
+
+
+def register_support_and_alert(conn, report_id, user_id, source_label="CLI"):
+    report = conn.execute("""
+        SELECT r.report_id, r.creator_id, r.status, r.description, l.building, l.room
+        FROM Reports r
+        JOIN Locations l ON l.location_id = r.location_id
+        WHERE r.report_id = ?
+    """, (report_id,)).fetchone()
+
+    if report is None:
+        return "not_found", 0
+    if report["status"] == "Resolved":
+        return "resolved", 0
+    if report["creator_id"] == user_id:
+        return "self", 0
+
+    try:
+        conn.execute("""
+            INSERT INTO ReportSupport(report_id, user_id)
+            VALUES (?, ?)
+        """, (report_id, user_id))
+    except sqlite3.IntegrityError:
+        return "duplicate", support_count(conn, report_id)
+
+    count = support_count(conn, report_id)
+    if count == 1:
+        conn.execute("""
+            UPDATE Reports SET admin_alert_sent = 1
+            WHERE report_id = ? AND admin_alert_sent = 0
+        """, (report_id,))
+        alert_msg = (
+            f"🚨 CampusFix Admin Alert\n"
+            f"Report #{report_id} received community support ({source_label})!\n"
+            f"Location: {report['building']} - {report['room']}\n"
+            f"Issue: {report['description']}\n"
+            f"Total Supporters: {count}\n"
+            f"To resolve: /resolve {report_id} Resolution note"
+        )
+        send_telegram_message(alert_msg, chat_id=TELEGRAM_CHAT_ID)
+
+    return "added", count
+
