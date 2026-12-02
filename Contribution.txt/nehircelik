@@ -1,0 +1,12 @@
+Part 2 – Database Schema, Seeding & Resolved Log Exporter
+Name: Nehir Çelik
+GitHub Username: celiknehir
+Student Number: 2509111008
+
+
+Contributions:
+Designed and implemented the relational SQLite database schema (initialize_database) with foreign key enforcement across 8 tables (Teams, Users, Locations, Categories, Reports, ReportSupport, ReportHistory, and Notifications).
+Added backward-compatible schema migration checks (PRAGMA table_info) for tracking Telegram message IDs.
+Created the database seeding workflow (seed_database) to populate demo student users, admin accounts, campus locations, and standard issue categories.
+Built the resolution duration calculator (format_duration) and automated text file exporter (export_resolved_reports_file) to generate structured audit logs in resolved_reports.txt.
+Main Responsibility: Relational database architecture, initial data seeding, and automated resolved-report logging.

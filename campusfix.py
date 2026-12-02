@@ -81,3 +81,213 @@ def is_authorized_admin(tg_user_id, chat_id):
         status = res.get("result", {}).get("status")
         return status in ("creator", "administrator", "member")
     return False
+def connect_db():
+    conn = sqlite3.connect(DB_NAME)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def initialize_database():
+    with connect_db() as conn:
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS Teams (
+            team_id INTEGER PRIMARY KEY,
+            team_name TEXT NOT NULL UNIQUE
+        );
+
+        CREATE TABLE IF NOT EXISTS Users (
+            user_id INTEGER PRIMARY KEY,
+            student_number TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('user', 'admin')),
+            team_id INTEGER,
+            active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
+            FOREIGN KEY(team_id) REFERENCES Teams(team_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS Locations (
+            location_id INTEGER PRIMARY KEY,
+            building TEXT NOT NULL,
+            room TEXT NOT NULL,
+            UNIQUE(building, room)
+        );
+
+        CREATE TABLE IF NOT EXISTS Categories (
+            category_id INTEGER PRIMARY KEY,
+            category_name TEXT NOT NULL,
+            issue_type TEXT NOT NULL,
+            UNIQUE(category_name, issue_type)
+        );
+
+        CREATE TABLE IF NOT EXISTS Reports (
+            report_id INTEGER PRIMARY KEY,
+            creator_id INTEGER NOT NULL,
+            location_id INTEGER NOT NULL,
+            category_id INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Open'
+                CHECK(status IN ('Open', 'In Progress', 'Resolved')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            resolved_at TEXT,
+            resolution TEXT,
+            resolved_by INTEGER,
+            admin_alert_sent INTEGER NOT NULL DEFAULT 0
+                CHECK(admin_alert_sent IN (0, 1)),
+            telegram_message_id INTEGER,
+            FOREIGN KEY(creator_id) REFERENCES Users(user_id),
+            FOREIGN KEY(location_id) REFERENCES Locations(location_id),
+            FOREIGN KEY(category_id) REFERENCES Categories(category_id),
+            FOREIGN KEY(resolved_by) REFERENCES Users(user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS ReportSupport (
+            support_id INTEGER PRIMARY KEY,
+            report_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            supported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(report_id, user_id),
+            FOREIGN KEY(report_id) REFERENCES Reports(report_id),
+            FOREIGN KEY(user_id) REFERENCES Users(user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS ReportHistory (
+            history_id INTEGER PRIMARY KEY,
+            report_id INTEGER NOT NULL,
+            admin_id INTEGER NOT NULL,
+            old_status TEXT NOT NULL,
+            new_status TEXT NOT NULL,
+            note TEXT,
+            changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(report_id) REFERENCES Reports(report_id),
+            FOREIGN KEY(admin_id) REFERENCES Users(user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS Notifications (
+            notification_id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            report_id INTEGER NOT NULL,
+            notification_type TEXT NOT NULL
+                CHECK(notification_type IN ('RESOLVED')),
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            is_read INTEGER NOT NULL DEFAULT 0 CHECK(is_read IN (0, 1)),
+            FOREIGN KEY(user_id) REFERENCES Users(user_id),
+            FOREIGN KEY(report_id) REFERENCES Reports(report_id),
+            UNIQUE(user_id, report_id, notification_type)
+        );
+        """)
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(Reports)").fetchall()]
+        if "telegram_message_id" not in cols:
+            conn.execute("ALTER TABLE Reports ADD COLUMN telegram_message_id INTEGER")
+
+
+def seed_database():
+    with connect_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO Teams(team_id, team_name) VALUES (1, 'Campus Operations')")
+
+        users = [
+            (101, "240101", "Team Member 1 (Reporter)", "user", None),
+            (102, "240102", "Team Member 2 (Supporter)", "user", None),
+            (103, "240103", "Instructor Student Demo", "user", None),
+            (901, "ADMIN-1", "Instructor Admin Demo", "admin", 1),
+        ]
+        conn.executemany("""
+            INSERT OR IGNORE INTO Users
+            (user_id, student_number, full_name, role, team_id)
+            VALUES (?, ?, ?, ?, ?)
+        """, users)
+
+        categories = [
+            ("Technical", "Projector"),
+            ("Technical", "Socket"),
+            ("Technical", "Computer"),
+            ("Furniture", "Chair"),
+            ("Furniture", "Desk"),
+            ("Cleaning", "Dirty classroom"),
+            ("Cleaning", "Full trash bin"),
+            ("Security", "Door lock"),
+            ("Infrastructure", "Lighting"),
+            ("Infrastructure", "Window"),
+            ("Other", "General"),
+        ]
+        conn.executemany("""
+            INSERT OR IGNORE INTO Categories(category_name, issue_type)
+            VALUES (?, ?)
+        """, categories)
+
+        locations = [
+            ("FLOOR 1", "101"),
+            ("FLOOR 2", "204"),
+            ("FLOOR Z", "Z-05"),
+        ]
+        conn.executemany("""
+            INSERT OR IGNORE INTO Locations(building, room)
+            VALUES (?, ?)
+        """, locations)
+
+        export_resolved_reports_file(conn)
+
+    print("Database initialized with 3 users (101, 102, 103) and 1 admin (901).")
+
+
+def format_duration(created_at_str, resolved_at_str):
+    start = datetime.fromisoformat(created_at_str)
+    end = datetime.fromisoformat(resolved_at_str)
+    elapsed = end - start
+    total_seconds = max(0, int(elapsed.total_seconds()))
+    days, rem = divmod(total_seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m {seconds}s"
+
+
+def export_resolved_reports_file(conn):
+    rows = conn.execute("""
+        SELECT r.report_id, l.building, l.room,
+               c.category_name, c.issue_type, r.description,
+               r.created_at, r.resolved_at, r.resolution,
+               resolver.full_name AS resolver,
+               COUNT(DISTINCT s.user_id) AS supporters
+        FROM Reports r
+        JOIN Locations l ON l.location_id = r.location_id
+        JOIN Categories c ON c.category_id = r.category_id
+        LEFT JOIN Users resolver ON resolver.user_id = r.resolved_by
+        LEFT JOIN ReportSupport s ON s.report_id = r.report_id
+        WHERE r.status = 'Resolved'
+        GROUP BY r.report_id
+        ORDER BY r.resolved_at ASC
+    """).fetchall()
+
+    lines = [
+        "============================================================",
+        "CAMPUSFIX — RESOLVED ISSUES LOG",
+        f"Last Updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "============================================================",
+        "",
+    ]
+
+    if not rows:
+        lines.append("No resolved issues recorded yet.")
+    else:
+        for row in rows:
+            duration_str = format_duration(row["created_at"], row["resolved_at"])
+            lines.extend([
+                f"Report #{row['report_id']} | Location: {row['building']} - {row['room']}",
+                f"Category: {row['category_name']} / {row['issue_type']}",
+                f"Issue: {row['description']}",
+                f"Created At: {row['created_at']}",
+                f"Resolved At: {row['resolved_at']}",
+                f"Resolution Duration: {duration_str}",
+                f"Supporters Count: {row['supporters']}",
+                f"Resolution Note: {row['resolution']}",
+                f"Resolved By: {row['resolver'] or 'Admin'}",
+                "-" * 60,
+            ])
+
+    with open(RESOLVED_LOG_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
